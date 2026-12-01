@@ -87,6 +87,8 @@ func main() {
 
 	for _, challenge := range data.Data {
 		metadata := HttpGetJSON[CodeChallengeMetadata]("https://www.codewars.com/api/v1/code-challenges/" + challenge.Id)
+		// Pace requests so a full history sync doesn't trip Codewars' rate limit
+		time.Sleep(500 * time.Millisecond)
 
 		for _, lang := range challenge.CompletedLanguages {
 			// Make directories for new languages
@@ -166,21 +168,58 @@ func ExecCommand(commands ...string) []byte {
 }
 
 func HttpGetJSON[T any](url string) T {
-	response, err := http.Get(url)
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer response.Body.Close()
+	var lastErr error
 
-	body, err := io.ReadAll(response.Body)
-	if err != nil {
-		log.Fatal(err)
+	for attempt := 1; attempt <= 5; attempt++ {
+		if attempt > 1 {
+			wait := time.Duration(attempt*attempt) * 5 * time.Second
+			log.Printf("retrying %s in %s (attempt %d): %v", url, wait, attempt, lastErr)
+			time.Sleep(wait)
+		}
+
+		request, err := http.NewRequest(http.MethodGet, url, nil)
+		if err != nil {
+			log.Fatal(err)
+		}
+		request.Header.Set("Accept", "application/json")
+		request.Header.Set("User-Agent", "codewars_bot (+https://github.com/BenIsenstein/codewars_bot)")
+
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+
+		body, err := io.ReadAll(response.Body)
+		response.Body.Close()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+
+		// Codewars sits behind Cloudflare, which answers rate limits and blocks
+		// with plain-text bodies like "error code: 1015" instead of JSON
+		if response.StatusCode != http.StatusOK {
+			lastErr = fmt.Errorf("status %d: %s", response.StatusCode, truncate(string(body), 200))
+			continue
+		}
+
+		var data T
+		if err := json.Unmarshal(body, &data); err != nil {
+			lastErr = fmt.Errorf("%v: %s", err, truncate(string(body), 200))
+			continue
+		}
+
+		return data
 	}
 
-	var data T
-	if err := json.Unmarshal(body, &data); err != nil {
-		log.Fatal(err)
-	}
+	log.Fatalf("GET %s failed: %v", url, lastErr)
+	panic("unreachable")
+}
 
-	return data
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "..."
 }
